@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -8,39 +9,61 @@ namespace IoTSharp.Client.Services;
 
 public sealed class IoTSharpApiClient : IDisposable
 {
+    private const int ApiSuccess = 10000;
+    private const int ApiInvalidData = 10016;
+    private const int ApiUserTokenNotAvailable = 10030;
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         PropertyNameCaseInsensitive = true
     };
 
-    private readonly HttpClient _httpClient = new()
+    private readonly HttpClient _httpClient = new(new HttpClientHandler
+    {
+        AllowAutoRedirect = false,
+        UseCookies = false
+    })
     {
         Timeout = TimeSpan.FromSeconds(30)
     };
 
-    private Uri? _baseAddress;
-    private string? _accessToken;
-    private Guid _customerId;
+    private readonly object _sessionLock = new();
+    private Session? _session;
+    private long _sessionGeneration;
+    private Task<Session>? _refreshTask;
 
-    public Guid CustomerId => _customerId;
-
-    public void Logout()
+    public Guid CustomerId
     {
-        _baseAddress = null;
-        _accessToken = null;
-        _customerId = Guid.Empty;
+        get
+        {
+            lock (_sessionLock)
+            {
+                return _session?.CustomerId ?? Guid.Empty;
+            }
+        }
     }
 
+    /// <summary>清除当前实例会话，并使正在进行的续期无法写回旧令牌。</summary>
+    public void Logout()
+    {
+        lock (_sessionLock)
+        {
+            ClearSession();
+        }
+    }
+
+    /// <summary>在指定 IoTSharp 实例生成一次登录验证码。</summary>
     public async Task<CaptchaSession> CreateCaptchaAsync(string serverUrl, CancellationToken cancellationToken = default)
     {
         var baseAddress = ParseBaseAddress(serverUrl);
         var clientId = Guid.NewGuid().ToString("N");
-        var result = await GetAsync<ApiEnvelope<CaptchaResponse>>(
-            $"api/Captcha/Index?clientid={Uri.EscapeDataString(clientId)}", false, cancellationToken, baseAddress);
+        var result = await SendAsync<ApiEnvelope<CaptchaResponse>>(
+            baseAddress, HttpMethod.Get, $"api/Captcha/Index?clientid={Uri.EscapeDataString(clientId)}", cancellationToken);
         var data = EnsureData(result, "获取验证码失败。");
         return new CaptchaSession(clientId, data.BigImage ?? string.Empty, data.SmallImage ?? string.Empty, data.Yheight);
     }
 
+    /// <summary>登录指定实例，读取用户归属后在内存建立会话。</summary>
     public async Task<UserContext> LoginAsync(
         string serverUrl,
         string userName,
@@ -50,45 +73,60 @@ public sealed class IoTSharpApiClient : IDisposable
         CancellationToken cancellationToken = default)
     {
         var baseAddress = ParseBaseAddress(serverUrl);
+        long generation;
+        lock (_sessionLock)
+        {
+            ClearSession();
+            generation = _sessionGeneration;
+        }
 
-        var loginEnvelope = await PostAsync<ApiEnvelope<LoginResponse>>(
+        var loginEnvelope = await SendAsync<ApiEnvelope<LoginResponse>>(
+            baseAddress,
+            HttpMethod.Post,
             "api/Account/Login",
-            new
+            cancellationToken,
+            body: new
             {
                 userName,
                 password,
                 captchaClientId,
                 captchaMove = (int)Math.Round(captchaMove)
-            },
-            false,
-            cancellationToken,
-            baseAddress);
+            });
 
-        var loginData = EnsureData(loginEnvelope, "登录失败。");
-        var accessToken = loginData.Token?.AccessToken;
-        if (string.IsNullOrWhiteSpace(accessToken))
+        var token = ReadToken(loginEnvelope, "登录失败。");
+        var refreshAt = GetRefreshTime(token);
+        var profile = await SendAsync<ApiEnvelope<MyInfoResponse>>(
+            baseAddress, HttpMethod.Get, "api/Account/MyInfo", cancellationToken, token.AccessToken);
+        var user = ParseUserContext(profile);
+
+        lock (_sessionLock)
         {
-            throw new InvalidOperationException("服务端未返回访问令牌。");
+            if (_sessionGeneration != generation)
+            {
+                throw new SessionExpiredException();
+            }
+
+            _session = new Session(baseAddress, token, refreshAt, user.CustomerId, generation);
         }
 
-        _baseAddress = baseAddress;
-        _accessToken = accessToken;
-        try
-        {
-            var user = await GetCurrentUserAsync(cancellationToken);
-            _customerId = user.CustomerId;
-            return user;
-        }
-        catch
-        {
-            Logout();
-            throw;
-        }
+        return user;
     }
 
+    /// <summary>读取当前会话的用户、客户和租户信息。</summary>
     public async Task<UserContext> GetCurrentUserAsync(CancellationToken cancellationToken = default)
     {
-        var result = await GetAsync<ApiEnvelope<MyInfoResponse>>("api/Account/MyInfo", true, cancellationToken);
+        var result = await ReadAuthorizedAsync<MyInfoResponse>(
+            HttpMethod.Get, "api/Account/MyInfo", cancellationToken);
+        return ParseUserContext(result);
+    }
+
+    private static UserContext ParseUserContext(ApiEnvelope<MyInfoResponse> result)
+    {
+        if (result.Code == ApiUserTokenNotAvailable)
+        {
+            throw new SessionExpiredException();
+        }
+
         var data = EnsureData(result, "获取当前用户失败。");
         var customerId = data.Customer?.Id ?? Guid.Empty;
         if (customerId == Guid.Empty)
@@ -124,7 +162,8 @@ public sealed class IoTSharpApiClient : IDisposable
             query.Add($"name={Uri.EscapeDataString(name)}");
         }
 
-        var result = await GetAsync<ApiEnvelope<PagedResponse<DeviceSummaryDto>>>($"api/Devices/Customers?{string.Join("&", query)}", true, cancellationToken);
+        var result = await ReadAuthorizedAsync<PagedResponse<DeviceSummaryDto>>(
+            HttpMethod.Get, $"api/Devices/Customers?{string.Join("&", query)}", cancellationToken);
         var data = EnsureData(result, "获取设备列表失败。");
         return data.Rows?
             .Select(device => new DeviceSummary(
@@ -140,7 +179,8 @@ public sealed class IoTSharpApiClient : IDisposable
 
     public async Task<DeviceDetail> GetDeviceDetailAsync(Guid deviceId, CancellationToken cancellationToken = default)
     {
-        var result = await GetAsync<ApiEnvelope<DeviceDetailDto>>($"api/Devices/{deviceId:D}", true, cancellationToken);
+        var result = await ReadAuthorizedAsync<DeviceDetailDto>(
+            HttpMethod.Get, $"api/Devices/{deviceId:D}", cancellationToken);
         var data = EnsureData(result, "获取设备详情失败。");
         return new DeviceDetail(
             data.Id,
@@ -158,14 +198,16 @@ public sealed class IoTSharpApiClient : IDisposable
 
     public async Task<IReadOnlyList<DataValueItem>> GetAttributeLatestAsync(Guid deviceId, CancellationToken cancellationToken = default)
     {
-        var result = await GetAsync<ApiEnvelope<List<DataPointDto>>>($"api/Devices/{deviceId:D}/AttributeLatest", true, cancellationToken);
+        var result = await ReadAuthorizedAsync<List<DataPointDto>>(
+            HttpMethod.Get, $"api/Devices/{deviceId:D}/AttributeLatest", cancellationToken);
         var data = EnsureData(result, "获取设备属性失败。");
         return data.Select(MapDataPoint).ToArray();
     }
 
     public async Task<IReadOnlyList<DataValueItem>> GetTelemetryLatestAsync(Guid deviceId, CancellationToken cancellationToken = default)
     {
-        var result = await GetAsync<ApiEnvelope<List<DataPointDto>>>($"api/Devices/{deviceId:D}/TelemetryLatest", true, cancellationToken);
+        var result = await ReadAuthorizedAsync<List<DataPointDto>>(
+            HttpMethod.Get, $"api/Devices/{deviceId:D}/TelemetryLatest", cancellationToken);
         var data = EnsureData(result, "获取最新遥测失败。");
         return data.Select(MapDataPoint).ToArray();
     }
@@ -175,8 +217,10 @@ public sealed class IoTSharpApiClient : IDisposable
         TelemetryQuery query,
         CancellationToken cancellationToken = default)
     {
-        var result = await PostAsync<ApiEnvelope<List<DataPointDto>>>(
+        var result = await ReadAuthorizedAsync<List<DataPointDto>>(
+            HttpMethod.Post,
             $"api/Devices/{deviceId:D}/TelemetryData",
+            cancellationToken,
             new
             {
                 keys = query.Keys,
@@ -184,9 +228,7 @@ public sealed class IoTSharpApiClient : IDisposable
                 end = query.EndUtc,
                 every = query.Every,
                 aggregate = query.Aggregate
-            },
-            true,
-            cancellationToken);
+            });
 
         var data = EnsureData(result, "查询遥测数据失败。");
         return data.Select(MapDataPoint).ToArray();
@@ -216,62 +258,225 @@ public sealed class IoTSharpApiClient : IDisposable
         return new Uri(address.AbsoluteUri.TrimEnd('/') + "/", UriKind.Absolute);
     }
 
-    private async Task<T> GetAsync<T>(string url, bool authorized, CancellationToken cancellationToken, Uri? baseAddress = null)
+    /// <summary>使用当前会话执行只读操作，遇到 401 时至多续期后重发一次。</summary>
+    private async Task<ApiEnvelope<T>> ReadAuthorizedAsync<T>(
+        HttpMethod method, string path, CancellationToken cancellationToken, object? body = null)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, ResolveRequestUri(url, baseAddress));
-        PrepareAuthorization(request, authorized);
-        return await SendAsync<T>(request, cancellationToken);
-    }
-
-    private async Task<T> PostAsync<T>(string url, object body, bool authorized, CancellationToken cancellationToken, Uri? baseAddress = null)
-    {
-        using var request = new HttpRequestMessage(HttpMethod.Post, ResolveRequestUri(url, baseAddress))
+        cancellationToken.ThrowIfCancellationRequested();
+        Session session;
+        lock (_sessionLock)
         {
-            Content = new StringContent(JsonSerializer.Serialize(body, JsonOptions), Encoding.UTF8, "application/json")
-        };
+            session = _session ?? throw new SessionExpiredException();
+        }
 
-        PrepareAuthorization(request, authorized);
-        return await SendAsync<T>(request, cancellationToken);
-    }
-
-    /// <summary>匿名请求使用当前输入地址，已登录请求使用会话绑定的实例。</summary>
-    private Uri ResolveRequestUri(string path, Uri? baseAddress)
-        => new(baseAddress ?? _baseAddress ?? throw new InvalidOperationException("当前尚未登录。"), path);
-
-    private void PrepareAuthorization(HttpRequestMessage request, bool authorized)
-    {
-        if (authorized)
+        var refreshed = DateTimeOffset.UtcNow >= session.RefreshAt;
+        if (refreshed)
         {
-            if (string.IsNullOrWhiteSpace(_accessToken))
+            session = await RefreshAsync(session, cancellationToken);
+        }
+
+        ApiEnvelope<T> result;
+        try
+        {
+            result = await SendAsync<ApiEnvelope<T>>(session.BaseAddress, method, path, cancellationToken, session.Token.AccessToken, body);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized && !refreshed)
+        {
+            session = await RefreshAsync(session, cancellationToken);
+            try
             {
-                throw new InvalidOperationException("当前尚未登录。");
+                result = await SendAsync<ApiEnvelope<T>>(session.BaseAddress, method, path, cancellationToken, session.Token.AccessToken, body);
+            }
+            catch (HttpRequestException retryError) when (retryError.StatusCode == HttpStatusCode.Unauthorized)
+            {
+                throw ExpireSession(session);
+            }
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
+        {
+            throw ExpireSession(session);
+        }
+
+        lock (_sessionLock)
+        {
+            EnsureCurrentSession(session);
+        }
+
+        if (result.Code == ApiUserTokenNotAvailable)
+        {
+            throw ExpireSession(session);
+        }
+
+        return result;
+    }
+
+    /// <summary>同一会话的并行请求共享续期结果。单个调用取消时仅停止等待。</summary>
+    private Task<Session> RefreshAsync(Session session, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_sessionLock)
+        {
+            var current = EnsureCurrentSession(session);
+            if (!ReferenceEquals(current, session))
+            {
+                return Task.FromResult(current);
             }
 
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _accessToken);
+            if (_refreshTask is not { IsCompleted: false })
+            {
+                _refreshTask = RefreshCurrentSessionAsync(session);
+            }
+
+            return _refreshTask.WaitAsync(cancellationToken);
         }
     }
 
-    private async Task<T> SendAsync<T>(HttpRequestMessage request, CancellationToken cancellationToken)
+    private async Task<Session> RefreshCurrentSessionAsync(Session session)
     {
-        using var response = await _httpClient.SendAsync(request, cancellationToken);
-        var content = await response.Content.ReadAsStringAsync(cancellationToken);
-        if (!response.IsSuccessStatusCode)
+        if (string.IsNullOrWhiteSpace(session.Token.RefreshToken))
         {
-            throw new InvalidOperationException($"请求失败: {(int)response.StatusCode} {response.ReasonPhrase} {content}".Trim());
+            throw ExpireSession(session);
         }
 
+        ApiEnvelope<LoginResponse> result;
+        try
+        {
+            result = await SendAsync<ApiEnvelope<LoginResponse>>(
+                session.BaseAddress,
+                HttpMethod.Post,
+                "api/Account/RefreshToken",
+                CancellationToken.None,
+                session.Token.AccessToken,
+                new { token = session.Token.AccessToken, refreshToken = session.Token.RefreshToken });
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
+        {
+            throw ExpireSession(session);
+        }
+
+        if (result.Code is ApiInvalidData or ApiUserTokenNotAvailable)
+        {
+            throw ExpireSession(session);
+        }
+
+        var token = ReadToken(result, "会话续期失败，请稍后重试。", includeServerMessage: false);
+        if (string.IsNullOrWhiteSpace(token.RefreshToken))
+        {
+            throw new InvalidOperationException("服务端未返回续期令牌，请稍后重试。");
+        }
+
+        var refreshed = session with { Token = token, RefreshAt = GetRefreshTime(token) };
+        lock (_sessionLock)
+        {
+            EnsureCurrentSession(session);
+            _session = refreshed;
+        }
+
+        return refreshed;
+    }
+
+    /// <summary>在会话锁内检查登录代次，防止旧请求使用另一实例的令牌。</summary>
+    private Session EnsureCurrentSession(Session session)
+    {
+        if (_session is not { } current || current.Generation != session.Generation)
+        {
+            throw new OperationCanceledException("当前会话已结束或切换。");
+        }
+
+        return current;
+    }
+
+    private InvalidOperationException ExpireSession(Session session)
+    {
+        lock (_sessionLock)
+        {
+            if (!ReferenceEquals(EnsureCurrentSession(session), session))
+            {
+                return new InvalidOperationException("会话已更新，请重试当前操作。");
+            }
+
+            ClearSession();
+        }
+
+        return new SessionExpiredException();
+    }
+
+    private void ClearSession()
+    {
+        _session = null;
+        _refreshTask = null;
+        _sessionGeneration++;
+    }
+
+    /// <summary>优先使用令牌相对有效期，兼容只返回绝对过期时间的实例。</summary>
+    private static DateTimeOffset GetRefreshTime(TokenResponse token)
+    {
+        if (string.IsNullOrWhiteSpace(token.RefreshToken))
+        {
+            return DateTimeOffset.MaxValue;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var expiry = token.ExpiresAt ?? DateTimeOffset.MaxValue;
+        if (token.ExpiresInSeconds > 0 && token.ExpiresInSeconds < (DateTimeOffset.MaxValue - now).TotalSeconds)
+        {
+            expiry = now.AddSeconds(token.ExpiresInSeconds);
+        }
+
+        if (expiry == DateTimeOffset.MaxValue)
+        {
+            return expiry;
+        }
+
+        var leadSeconds = Math.Clamp((expiry - now).TotalSeconds / 10, 0, 120);
+        return expiry.AddSeconds(-leadSeconds);
+    }
+
+    private async Task<T> SendAsync<T>(
+        Uri baseAddress, HttpMethod method, string path, CancellationToken cancellationToken,
+        string? accessToken = null, object? body = null)
+    {
+        using var request = new HttpRequestMessage(method, new Uri(baseAddress, path));
+        if (accessToken is not null)
+        {
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        }
+
+        if (body is not null)
+        {
+            request.Content = new StringContent(JsonSerializer.Serialize(body, JsonOptions), Encoding.UTF8, "application/json");
+        }
+
+        using var response = await _httpClient.SendAsync(request, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            var message = response.StatusCode == HttpStatusCode.Forbidden
+                ? "当前账号没有执行此操作的权限（403）。"
+                : $"IoTSharp 请求失败（HTTP {(int)response.StatusCode}）。";
+            throw new HttpRequestException(message, null, response.StatusCode);
+        }
+
+        var content = await response.Content.ReadAsStringAsync(cancellationToken);
         var data = JsonSerializer.Deserialize<T>(content, JsonOptions);
         return data ?? throw new InvalidOperationException("服务端返回了无法解析的数据。");
     }
 
-    private static T EnsureData<T>(ApiEnvelope<T> envelope, string defaultMessage)
+    private static TokenResponse ReadToken(ApiEnvelope<LoginResponse> envelope, string defaultMessage, bool includeServerMessage = true)
     {
-        if (envelope.Code is not 0 && envelope.Code is not 200)
+        var token = EnsureData(envelope, defaultMessage, includeServerMessage).Token;
+        return token is null || string.IsNullOrWhiteSpace(token.AccessToken)
+            ? throw new InvalidOperationException("服务端未返回访问令牌。")
+            : token;
+    }
+
+    private static T EnsureData<T>(ApiEnvelope<T> envelope, string defaultMessage, bool includeServerMessage = true)
+    {
+        if (envelope.Code is 0 or 200 or ApiSuccess && envelope.Data is { } data)
         {
-            throw new InvalidOperationException(envelope.Message ?? defaultMessage);
+            return data;
         }
 
-        return envelope.Data ?? throw new InvalidOperationException(envelope.Message ?? defaultMessage);
+        throw new InvalidOperationException(includeServerMessage ? envelope.Message ?? defaultMessage : defaultMessage);
     }
 
     private static DataValueItem MapDataPoint(DataPointDto item)
@@ -296,8 +501,11 @@ public sealed class IoTSharpApiClient : IDisposable
 
     public void Dispose()
     {
+        Logout();
         _httpClient.Dispose();
     }
+
+    private sealed record Session(Uri BaseAddress, TokenResponse Token, DateTimeOffset RefreshAt, Guid CustomerId, long Generation);
 
     private sealed class ApiEnvelope<T>
     {
@@ -345,6 +553,15 @@ public sealed class IoTSharpApiClient : IDisposable
     {
         [JsonPropertyName("access_token")]
         public string? AccessToken { get; set; }
+
+        [JsonPropertyName("refresh_token")]
+        public string? RefreshToken { get; set; }
+
+        [JsonPropertyName("expires_in")]
+        public long ExpiresInSeconds { get; set; }
+
+        [JsonPropertyName("expires")]
+        public DateTimeOffset? ExpiresAt { get; set; }
     }
 
     private sealed class MyInfoResponse

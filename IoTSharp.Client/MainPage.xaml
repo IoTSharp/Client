@@ -23,7 +23,10 @@
                         <Border.StrokeShape>
                             <RoundRectangle CornerRadius="10" />
                         </Border.StrokeShape>
-                        <Label Text="{Binding StatusMessage}" TextColor="#E2E8F0" />
+                        <VerticalStackLayout Spacing="4">
+                            <Label Text="{Binding StatusMessage}" TextColor="#E2E8F0" />
+                            <Label Text="{Binding ErrorMessage}" TextColor="#FCA5A5" IsVisible="{Binding HasError}" />
+                        </VerticalStackLayout>
                     </Border>
                 </Grid>
             </Border>
@@ -74,8 +77,6 @@
                             <Label Text="移动滑块，使拼图块与缺口对齐。" TextColor="#64748B" />
                         </VerticalStackLayout>
 
-                        <Label Text="{Binding ErrorMessage}" TextColor="#DC2626" />
-
                         <Grid ColumnDefinitions="*,*" ColumnSpacing="12">
                             <Button Text="刷新验证码" Command="{Binding RefreshCaptchaCommand}" />
                             <Button Grid.Column="1" Text="登录" Command="{Binding LoginCommand}" />
@@ -120,8 +121,12 @@
                             <CollectionView x:Name="DeviceList" ItemsSource="{Binding Devices}"
                                             SelectedItem="{Binding SelectedDevice}"
                                             SelectionMode="Single"
-                                            InputTransparent="{Binding IsBusy}"
                                             HeightRequest="250">
+                                <CollectionView.Triggers>
+                                    <DataTrigger TargetType="CollectionView" Binding="{Binding IsBusy}" Value="True">
+                                        <Setter Property="IsEnabled" Value="False" />
+                                    </DataTrigger>
+                                </CollectionView.Triggers>
                                 <CollectionView.ItemTemplate>
                                     <DataTemplate x:DataType="models:DeviceSummary">
                                         <Border Margin="0,0,0,10" BackgroundColor="#F8FAFC" Stroke="#E2E8F0" StrokeThickness="1" Padding="12">
@@ -144,7 +149,7 @@
                         </VerticalStackLayout>
                     </Border>
 
-                    <VerticalStackLayout x:Name="DeviceDetailPanel" Grid.Row="1" Spacing="18">
+                    <VerticalStackLayout x:Name="DeviceDetailPanel" Grid.Row="1" Spacing="18" IsVisible="{Binding HasSelectedDevice}">
                         <Border BackgroundColor="White" Stroke="#E2E8F0" StrokeThickness="1" Padding="18">
                             <Border.StrokeShape>
                                 <RoundRectangle CornerRadius="18" />

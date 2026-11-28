@@ -163,6 +163,8 @@ public partial class MainWindowViewModel : ViewModelBase
 
     public bool HasSelectedDevice => SelectedDeviceDetail is not null;
 
+    public bool HasError => !string.IsNullOrWhiteSpace(ErrorMessage);
+
     public string CurrentSessionText => string.IsNullOrWhiteSpace(CurrentUserDisplayName)
         ? string.Empty
         : $"{CurrentUserDisplayName} · {CurrentCustomerDisplayName}";
@@ -181,6 +183,8 @@ public partial class MainWindowViewModel : ViewModelBase
         OnPropertyChanged(nameof(ShowLoginPanel));
         OnPropertyChanged(nameof(ShowWorkspace));
         OnPropertyChanged(nameof(CurrentSessionText));
+        RefreshCaptchaCommand.NotifyCanExecuteChanged();
+        LoginCommand.NotifyCanExecuteChanged();
         LoadDevicesCommand.NotifyCanExecuteChanged();
         QueryTelemetryCommand.NotifyCanExecuteChanged();
         LogoutCommand.NotifyCanExecuteChanged();
@@ -194,12 +198,11 @@ public partial class MainWindowViewModel : ViewModelBase
 
     partial void OnPasswordChanged(string value) => LoginCommand.NotifyCanExecuteChanged();
 
+    partial void OnErrorMessageChanged(string value) => OnPropertyChanged(nameof(HasError));
+
     partial void OnServerUrlChanged(string value)
     {
-        CaptchaClientId = string.Empty;
-        CaptchaBackgroundImage = null;
-        CaptchaPieceImage = null;
-        CaptchaMove = 0;
+        ResetSession("实例地址已更改，请重新获取验证码。", clearUserName: true);
         RefreshCaptchaCommand.NotifyCanExecuteChanged();
         LoginCommand.NotifyCanExecuteChanged();
     }
@@ -208,42 +211,36 @@ public partial class MainWindowViewModel : ViewModelBase
 
     partial void OnSelectedDeviceChanged(DeviceSummary? value)
     {
+        ClearDeviceDetails();
         QueryTelemetryCommand.NotifyCanExecuteChanged();
-        if (value is null)
+        if (!IsBusy && IsAuthenticated && value is not null)
         {
-            SelectedDeviceDetail = null;
-            Attributes.Clear();
-            LatestTelemetry.Clear();
-            QueryTelemetryResults.Clear();
-            ClearTelemetryVisuals();
-            TelemetrySummary = "请选择设备。";
-            return;
+            _ = LoadSelectedDeviceAsync(value);
         }
-
-        _ = LoadSelectedDeviceAsync(value);
     }
 
-    partial void OnSelectedDeviceDetailChanged(DeviceDetail? value) => OnPropertyChanged(nameof(HasSelectedDevice));
+    partial void OnSelectedDeviceDetailChanged(DeviceDetail? value)
+    {
+        OnPropertyChanged(nameof(HasSelectedDevice));
+        QueryTelemetryCommand.NotifyCanExecuteChanged();
+    }
 
-    private bool CanPrepareLogin() => !IsBusy && !string.IsNullOrWhiteSpace(ServerUrl);
+    private bool CanPrepareLogin() => !IsAuthenticated && !IsBusy && !string.IsNullOrWhiteSpace(ServerUrl);
 
-    private bool CanLogin() => !IsBusy
-                               && !string.IsNullOrWhiteSpace(ServerUrl)
+    private bool CanLogin() => CanPrepareLogin()
                                && !string.IsNullOrWhiteSpace(UserName)
                                && !string.IsNullOrWhiteSpace(Password)
                                && !string.IsNullOrWhiteSpace(CaptchaClientId);
 
     private bool CanLoadDevices() => IsAuthenticated && !IsBusy;
 
-    private bool CanQueryTelemetry() => IsAuthenticated && SelectedDevice is not null && !IsBusy;
+    private bool CanQueryTelemetry() => IsAuthenticated && HasSelectedDevice && !IsBusy;
 
     private async Task RefreshCaptchaAsync()
     {
         await ExecuteBusyAsync("正在获取验证码...", async () =>
         {
-            ClearError();
-            var captcha = await _apiClient.CreateCaptchaAsync(ServerUrl);
-            ApplyCaptcha(captcha);
+            await LoadCaptchaCoreAsync();
             StatusMessage = "验证码已更新，请移动滑块后登录。";
         });
     }
@@ -252,12 +249,12 @@ public partial class MainWindowViewModel : ViewModelBase
     {
         await ExecuteBusyAsync("正在登录 IoTSharp...", async () =>
         {
-            ClearError();
             var user = await _apiClient.LoginAsync(ServerUrl, UserName, Password, CaptchaClientId, CaptchaMove);
             CurrentUserDisplayName = user.DisplayName;
             CurrentCustomerDisplayName = $"{user.CustomerName} / {user.TenantName}";
             IsAuthenticated = true;
             Password = string.Empty;
+            ClearCaptcha();
             StatusMessage = "登录成功，正在加载设备列表。";
             await LoadDevicesCoreAsync();
         }, refreshCaptchaOnFailure: true);
@@ -270,6 +267,8 @@ public partial class MainWindowViewModel : ViewModelBase
 
     private async Task LoadDevicesCoreAsync()
     {
+        var selectedId = SelectedDevice?.Id;
+        var selectedKeys = TelemetryKeys;
         var devices = await _apiClient.GetDevicesAsync(_apiClient.CustomerId, DeviceSearchText, OnlyActiveDevices);
         ReplaceCollection(Devices, devices);
         DeviceInventorySummary = BuildDeviceInventorySummary();
@@ -282,8 +281,13 @@ public partial class MainWindowViewModel : ViewModelBase
             return;
         }
 
-        var selection = Devices.FirstOrDefault(device => device.Id == SelectedDevice?.Id) ?? Devices[0];
+        var selection = Devices.FirstOrDefault(device => device.Id == selectedId) ?? Devices[0];
         SelectedDevice = selection;
+        if (selection.Id == selectedId)
+        {
+            TelemetryKeys = selectedKeys;
+        }
+
         await LoadSelectedDeviceCoreAsync(selection);
     }
 
@@ -296,9 +300,18 @@ public partial class MainWindowViewModel : ViewModelBase
         var detailTask = _apiClient.GetDeviceDetailAsync(device.Id);
         var attributeTask = _apiClient.GetAttributeLatestAsync(device.Id);
         var telemetryTask = _apiClient.GetTelemetryLatestAsync(device.Id);
-        await Task.WhenAll(detailTask, attributeTask, telemetryTask);
+        var load = Task.WhenAll(detailTask, attributeTask, telemetryTask);
+        try
+        {
+            await load;
+        }
+        catch when (load.Exception?.InnerExceptions.OfType<SessionExpiredException>().FirstOrDefault() is { } expired)
+        {
+            // 并行请求可能同时失败，优先处理需要重新登录的结果。
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(expired);
+        }
 
-        if (SelectedDevice?.Id != device.Id)
+        if (!IsAuthenticated || SelectedDevice?.Id != device.Id)
         {
             return;
         }
@@ -322,14 +335,13 @@ public partial class MainWindowViewModel : ViewModelBase
 
     private async Task QueryTelemetryAsync()
     {
-        if (SelectedDevice is null)
+        if (SelectedDevice is not { } device)
         {
             return;
         }
 
         await ExecuteBusyAsync("正在查询遥测数据...", async () =>
         {
-            ClearError();
             var beginUtc = ParseDateTime(TelemetryBeginText, "开始时间");
             var endUtc = ParseDateTime(TelemetryEndText, "结束时间");
             if (endUtc <= beginUtc)
@@ -342,8 +354,13 @@ public partial class MainWindowViewModel : ViewModelBase
                 : TimeSpan.Parse(TelemetryEveryText);
 
             var results = await _apiClient.QueryTelemetryAsync(
-                SelectedDevice.Id,
+                device.Id,
                 new TelemetryQuery(TelemetryKeys, beginUtc, endUtc, every, SelectedAggregate));
+
+            if (!IsAuthenticated || SelectedDevice?.Id != device.Id)
+            {
+                return;
+            }
 
             ReplaceCollection(QueryTelemetryResults, results);
             UpdateQueryTelemetryVisuals();
@@ -353,25 +370,45 @@ public partial class MainWindowViewModel : ViewModelBase
 
     private void Logout()
     {
+        ResetSession("已退出登录，请重新获取验证码。");
+        _ = RefreshCaptchaAsync();
+    }
+
+    /// <summary>结束当前会话并清理凭据、验证码和租户数据。</summary>
+    private void ResetSession(string message, bool clearUserName = false)
+    {
         _apiClient.Logout();
         IsAuthenticated = false;
         CurrentUserDisplayName = string.Empty;
         CurrentCustomerDisplayName = string.Empty;
         Password = string.Empty;
-        ReplaceCollection(Devices, Array.Empty<DeviceSummary>());
-        ReplaceCollection(Attributes, Array.Empty<DataValueItem>());
-        ReplaceCollection(LatestTelemetry, Array.Empty<DataValueItem>());
-        ReplaceCollection(QueryTelemetryResults, Array.Empty<DataValueItem>());
+        if (clearUserName)
+        {
+            UserName = string.Empty;
+        }
+
+        ClearCaptcha();
         SelectedDevice = null;
-        SelectedDeviceDetail = null;
-        TelemetryKeys = string.Empty;
+        Devices.Clear();
+        DeviceSearchText = string.Empty;
         DeviceInventorySummary = "登录后加载设备库存。";
-        ClearTelemetryVisuals();
-        TelemetrySummary = "已退出登录。";
-        StatusMessage = "已退出登录，请重新获取验证码。";
-        _ = RefreshCaptchaAsync();
+        ErrorMessage = string.Empty;
+        StatusMessage = message;
     }
 
+    /// <summary>在切换设备时丢弃旧详情和遥测结果。</summary>
+    private void ClearDeviceDetails()
+    {
+        SelectedDeviceDetail = null;
+        Attributes.Clear();
+        LatestTelemetry.Clear();
+        QueryTelemetryResults.Clear();
+        TelemetryKeys = string.Empty;
+        ClearTelemetryVisuals();
+        TelemetrySummary = "请选择设备。";
+    }
+
+    /// <summary>串行执行界面请求，并在会话失效时返回登录页。</summary>
     private async Task ExecuteBusyAsync(string busyMessage, Func<Task> action, bool refreshCaptchaOnFailure = false)
     {
         if (IsBusy)
@@ -380,16 +417,21 @@ public partial class MainWindowViewModel : ViewModelBase
         }
 
         IsBusy = true;
+        ErrorMessage = string.Empty;
         StatusMessage = busyMessage;
 
         try
         {
             await action();
         }
+        catch (SessionExpiredException)
+        {
+            ResetSession("登录会话已过期，请重新获取验证码并登录。", clearUserName: true);
+        }
         catch (Exception ex)
         {
             ErrorMessage = ex.Message;
-            StatusMessage = "操作失败，请检查服务地址、验证码或接口返回。";
+            StatusMessage = "操作未完成。";
             if (refreshCaptchaOnFailure && ShowLoginPanel)
             {
                 await RefreshCaptchaAfterFailureAsync();
@@ -405,16 +447,30 @@ public partial class MainWindowViewModel : ViewModelBase
     {
         try
         {
-            var captcha = await _apiClient.CreateCaptchaAsync(ServerUrl);
-            ApplyCaptcha(captcha);
+            await LoadCaptchaCoreAsync();
         }
         catch
         {
-            // Ignore secondary captcha failures so the original error remains visible.
+            // 保留原始登录错误。刷新失败后可手动获取新的验证码。
         }
     }
 
-    private void ClearError() => ErrorMessage = string.Empty;
+    /// <summary>使旧挑战失效，再为当前实例请求新的验证码。</summary>
+    private async Task LoadCaptchaCoreAsync()
+    {
+        ClearCaptcha();
+        var captcha = await _apiClient.CreateCaptchaAsync(ServerUrl);
+        ApplyCaptcha(captcha);
+    }
+
+    /// <summary>丢弃上一挑战的标识、图片和滑块位置。</summary>
+    private void ClearCaptcha()
+    {
+        CaptchaClientId = string.Empty;
+        CaptchaBackgroundImage = null;
+        CaptchaPieceImage = null;
+        CaptchaMove = 0;
+    }
 
     private static DateTime ParseDateTime(string text, string fieldName)
     {
