@@ -18,6 +18,7 @@ public sealed class IoTSharpApiClient : IDisposable
         Timeout = TimeSpan.FromSeconds(30)
     };
 
+    private Uri? _baseAddress;
     private string? _accessToken;
     private Guid _customerId;
 
@@ -25,16 +26,17 @@ public sealed class IoTSharpApiClient : IDisposable
 
     public void Logout()
     {
+        _baseAddress = null;
         _accessToken = null;
         _customerId = Guid.Empty;
-        _httpClient.DefaultRequestHeaders.Authorization = null;
     }
 
     public async Task<CaptchaSession> CreateCaptchaAsync(string serverUrl, CancellationToken cancellationToken = default)
     {
-        ConfigureBaseAddress(serverUrl);
+        var baseAddress = ParseBaseAddress(serverUrl);
         var clientId = Guid.NewGuid().ToString("N");
-        var result = await GetAsync<ApiEnvelope<CaptchaResponse>>($"api/Captcha/Index?clientid={Uri.EscapeDataString(clientId)}", false, cancellationToken);
+        var result = await GetAsync<ApiEnvelope<CaptchaResponse>>(
+            $"api/Captcha/Index?clientid={Uri.EscapeDataString(clientId)}", false, cancellationToken, baseAddress);
         var data = EnsureData(result, "获取验证码失败。");
         return new CaptchaSession(clientId, data.BigImage ?? string.Empty, data.SmallImage ?? string.Empty, data.Yheight);
     }
@@ -47,7 +49,7 @@ public sealed class IoTSharpApiClient : IDisposable
         double captchaMove,
         CancellationToken cancellationToken = default)
     {
-        ConfigureBaseAddress(serverUrl);
+        var baseAddress = ParseBaseAddress(serverUrl);
 
         var loginEnvelope = await PostAsync<ApiEnvelope<LoginResponse>>(
             "api/Account/Login",
@@ -59,7 +61,8 @@ public sealed class IoTSharpApiClient : IDisposable
                 captchaMove = (int)Math.Round(captchaMove)
             },
             false,
-            cancellationToken);
+            cancellationToken,
+            baseAddress);
 
         var loginData = EnsureData(loginEnvelope, "登录失败。");
         var accessToken = loginData.Token?.AccessToken;
@@ -68,12 +71,19 @@ public sealed class IoTSharpApiClient : IDisposable
             throw new InvalidOperationException("服务端未返回访问令牌。");
         }
 
+        _baseAddress = baseAddress;
         _accessToken = accessToken;
-        _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-
-        var user = await GetCurrentUserAsync(cancellationToken);
-        _customerId = user.CustomerId;
-        return user;
+        try
+        {
+            var user = await GetCurrentUserAsync(cancellationToken);
+            _customerId = user.CustomerId;
+            return user;
+        }
+        catch
+        {
+            Logout();
+            throw;
+        }
     }
 
     public async Task<UserContext> GetCurrentUserAsync(CancellationToken cancellationToken = default)
@@ -182,7 +192,8 @@ public sealed class IoTSharpApiClient : IDisposable
         return data.Select(MapDataPoint).ToArray();
     }
 
-    private void ConfigureBaseAddress(string serverUrl)
+    /// <summary>解析实例地址并保留部署路径。未填写协议时使用 HTTPS。</summary>
+    private static Uri ParseBaseAddress(string serverUrl)
     {
         if (string.IsNullOrWhiteSpace(serverUrl))
         {
@@ -190,26 +201,31 @@ public sealed class IoTSharpApiClient : IDisposable
         }
 
         var normalized = serverUrl.Trim();
-        if (!normalized.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
-            !normalized.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        if (!normalized.Contains("://", StringComparison.Ordinal))
         {
-            normalized = $"http://{normalized}";
+            normalized = $"https://{normalized}";
         }
 
-        normalized = normalized.TrimEnd('/') + "/";
-        _httpClient.BaseAddress = new Uri(normalized, UriKind.Absolute);
+        if (!Uri.TryCreate(normalized, UriKind.Absolute, out var address) ||
+            address.Scheme is not ("http" or "https") || string.IsNullOrEmpty(address.Host) ||
+            address.UserInfo.Length != 0 || address.Query.Length != 0 || address.Fragment.Length != 0)
+        {
+            throw new InvalidOperationException("请输入有效的 IoTSharp HTTP 或 HTTPS 实例地址。");
+        }
+
+        return new Uri(address.AbsoluteUri.TrimEnd('/') + "/", UriKind.Absolute);
     }
 
-    private async Task<T> GetAsync<T>(string url, bool authorized, CancellationToken cancellationToken)
+    private async Task<T> GetAsync<T>(string url, bool authorized, CancellationToken cancellationToken, Uri? baseAddress = null)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        using var request = new HttpRequestMessage(HttpMethod.Get, ResolveRequestUri(url, baseAddress));
         PrepareAuthorization(request, authorized);
         return await SendAsync<T>(request, cancellationToken);
     }
 
-    private async Task<T> PostAsync<T>(string url, object body, bool authorized, CancellationToken cancellationToken)
+    private async Task<T> PostAsync<T>(string url, object body, bool authorized, CancellationToken cancellationToken, Uri? baseAddress = null)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, url)
+        using var request = new HttpRequestMessage(HttpMethod.Post, ResolveRequestUri(url, baseAddress))
         {
             Content = new StringContent(JsonSerializer.Serialize(body, JsonOptions), Encoding.UTF8, "application/json")
         };
@@ -217,6 +233,10 @@ public sealed class IoTSharpApiClient : IDisposable
         PrepareAuthorization(request, authorized);
         return await SendAsync<T>(request, cancellationToken);
     }
+
+    /// <summary>匿名请求使用当前输入地址，已登录请求使用会话绑定的实例。</summary>
+    private Uri ResolveRequestUri(string path, Uri? baseAddress)
+        => new(baseAddress ?? _baseAddress ?? throw new InvalidOperationException("当前尚未登录。"), path);
 
     private void PrepareAuthorization(HttpRequestMessage request, bool authorized)
     {

@@ -13,20 +13,13 @@
                 <Border.StrokeShape>
                     <RoundRectangle CornerRadius="18" />
                 </Border.StrokeShape>
-                <Grid RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto" RowSpacing="10" ColumnSpacing="12">
-                    <VerticalStackLayout>
-                        <Label Text="IoTSharp .NET MAUI Client" FontSize="26" FontAttributes="Bold" TextColor="White" />
-                        <Label Text="面向 IoTSharp/IoTSharp 的 MAUI 客户端，支持登录、设备属性、最新遥测和聚合数据查询。"
-                               TextColor="#CBD5E1" />
-                    </VerticalStackLayout>
-
-                    <HorizontalStackLayout Grid.Column="1" Spacing="12" VerticalOptions="Center">
-                        <ActivityIndicator IsVisible="{Binding IsBusy}" IsRunning="{Binding IsBusy}" Color="White" />
-                        <Label Text="{Binding CurrentSessionText}" TextColor="White" VerticalTextAlignment="Center" IsVisible="{Binding ShowWorkspace}" />
-                        <Button Text="退出登录" Command="{Binding LogoutCommand}" IsVisible="{Binding ShowWorkspace}" />
-                    </HorizontalStackLayout>
-
-                    <Border Grid.Row="1" Grid.ColumnSpan="2" BackgroundColor="#1E293B" Padding="12,10" StrokeThickness="0">
+                <Grid RowDefinitions="Auto,Auto,Auto" ColumnDefinitions="*,Auto" RowSpacing="10" ColumnSpacing="10">
+                    <Label Text="IoTSharp" FontSize="26" FontAttributes="Bold" TextColor="White" VerticalOptions="Center" />
+                    <ActivityIndicator Grid.Column="1" IsVisible="{Binding IsBusy}" IsRunning="{Binding IsBusy}" Color="White" />
+                    <Label Grid.Row="1" Text="{Binding CurrentSessionText}" TextColor="White" VerticalTextAlignment="Center"
+                           LineBreakMode="TailTruncation" IsVisible="{Binding ShowWorkspace}" />
+                    <Button Grid.Row="1" Grid.Column="1" Text="退出登录" Command="{Binding LogoutCommand}" IsVisible="{Binding ShowWorkspace}" />
+                    <Border Grid.Row="2" Grid.ColumnSpan="2" BackgroundColor="#1E293B" Padding="12,10" StrokeThickness="0">
                         <Border.StrokeShape>
                             <RoundRectangle CornerRadius="10" />
                         </Border.StrokeShape>
@@ -35,7 +28,7 @@
                 </Grid>
             </Border>
 
-            <Grid ColumnDefinitions="380,*" ColumnSpacing="18" IsVisible="{Binding ShowLoginPanel}">
+            <Grid MaximumWidthRequest="480" IsVisible="{Binding ShowLoginPanel}">
                 <Border BackgroundColor="White" Stroke="#E2E8F0" StrokeThickness="1" Padding="20">
                     <Border.StrokeShape>
                         <RoundRectangle CornerRadius="18" />
@@ -46,7 +39,7 @@
 
                         <VerticalStackLayout Spacing="6">
                             <Label Text="服务地址" FontAttributes="Bold" />
-                            <Entry Text="{Binding ServerUrl}" Placeholder="http://localhost:5000" />
+                            <Entry Text="{Binding ServerUrl}" IsReadOnly="{Binding IsBusy}" Keyboard="Url" Placeholder="https://iotsharp.online" />
                         </VerticalStackLayout>
 
                         <VerticalStackLayout Spacing="6">
@@ -61,72 +54,43 @@
 
                         <VerticalStackLayout Spacing="8">
                             <Label Text="滑块验证码" FontAttributes="Bold" />
-                            <Border BackgroundColor="#0F172A" Stroke="#CBD5E1" StrokeThickness="1" Padding="10">
+                            <Border x:Name="CaptchaFrame" BackgroundColor="#0F172A" StrokeThickness="0" SizeChanged="OnCaptchaSizeChanged">
                                 <Border.StrokeShape>
                                     <RoundRectangle CornerRadius="12" />
                                 </Border.StrokeShape>
-                                <AbsoluteLayout WidthRequest="{Binding CaptchaCanvasWidth}" HeightRequest="{Binding CaptchaCanvasHeight}">
-                                    <Image Source="{Binding CaptchaBackgroundImage}"
-                                           Aspect="AspectFill"
-                                           AbsoluteLayout.LayoutBounds="0,0,1,1"
-                                           AbsoluteLayout.LayoutFlags="All" />
-                                    <Image Source="{Binding CaptchaPieceImage}"
-                                           TranslationX="{Binding CaptchaMove}"
-                                           TranslationY="{Binding CaptchaYOffset}" />
-                                </AbsoluteLayout>
+                                <Grid x:Name="CaptchaViewport" HorizontalOptions="Center" IsClippedToBounds="True">
+                                    <AbsoluteLayout x:Name="CaptchaCanvas" HorizontalOptions="Start" VerticalOptions="Start"
+                                                    AnchorX="0" AnchorY="0" SizeChanged="OnCaptchaSizeChanged"
+                                                    WidthRequest="{Binding CaptchaCanvasWidth}" HeightRequest="{Binding CaptchaCanvasHeight}">
+                                        <Image Source="{Binding CaptchaBackgroundImage}" Aspect="AspectFill"
+                                               AbsoluteLayout.LayoutBounds="0,0,1,1" AbsoluteLayout.LayoutFlags="All" />
+                                        <Image Source="{Binding CaptchaPieceImage}"
+                                               WidthRequest="{Binding CaptchaPieceWidth}" HeightRequest="{Binding CaptchaPieceHeight}"
+                                               TranslationX="{Binding CaptchaMove}" TranslationY="{Binding CaptchaYOffset}" />
+                                    </AbsoluteLayout>
+                                </Grid>
                             </Border>
                             <Slider Minimum="0" Maximum="{Binding CaptchaMaxOffset}" Value="{Binding CaptchaMove}" />
-                            <Label Text="拖动上方拼图块到缺口位置后再登录。" TextColor="#64748B" />
+                            <Label Text="移动滑块，使拼图块与缺口对齐。" TextColor="#64748B" />
                         </VerticalStackLayout>
 
                         <Label Text="{Binding ErrorMessage}" TextColor="#DC2626" />
 
-                        <HorizontalStackLayout Spacing="12">
+                        <Grid ColumnDefinitions="*,*" ColumnSpacing="12">
                             <Button Text="刷新验证码" Command="{Binding RefreshCaptchaCommand}" />
-                            <Button Text="登录" Command="{Binding LoginCommand}" />
-                        </HorizontalStackLayout>
+                            <Button Grid.Column="1" Text="登录" Command="{Binding LoginCommand}" />
+                        </Grid>
                     </VerticalStackLayout>
                 </Border>
 
-                <Border Grid.Column="1" BackgroundColor="White" Stroke="#E2E8F0" StrokeThickness="1" Padding="28">
-                    <Border.StrokeShape>
-                        <RoundRectangle CornerRadius="18" />
-                    </Border.StrokeShape>
-                    <VerticalStackLayout Spacing="18">
-                        <Label Text="客户端功能概览" FontSize="24" FontAttributes="Bold" />
-                        <Label Text="当前实现已改为 .NET MAUI，避免 Avalonia + AtomUI 的商业授权依赖，并继续聚焦 IoTSharp 核心运维场景。"
-                               TextColor="#475569" />
-
-                        <Border BackgroundColor="#F8FAFC" StrokeThickness="0" Padding="18">
-                            <Border.StrokeShape>
-                                <RoundRectangle CornerRadius="14" />
-                            </Border.StrokeShape>
-                            <VerticalStackLayout Spacing="10">
-                                <Label Text="已支持能力" FontSize="18" FontAttributes="Bold" />
-                                <Label Text="• 登录 IoTSharp 并处理服务端滑块验证码" />
-                                <Label Text="• 获取当前用户、客户和租户上下文" />
-                                <Label Text="• 按客户查询设备列表，并支持设备名搜索" />
-                                <Label Text="• 查看设备属性、最新遥测、聚合遥测结果" />
-                            </VerticalStackLayout>
-                        </Border>
-
-                        <Border BackgroundColor="#F8FAFC" StrokeThickness="0" Padding="18">
-                            <Border.StrokeShape>
-                                <RoundRectangle CornerRadius="14" />
-                            </Border.StrokeShape>
-                            <VerticalStackLayout Spacing="10">
-                                <Label Text="聚合查询示例" FontSize="18" FontAttributes="Bold" />
-                                <Label Text="输入 keys、开始结束时间、采样间隔 every，再选择 Mean/Max/Min/Sum 等聚合方式即可。"
-                                       TextColor="#475569" />
-                                <Label Text="例如：keys = temp,humidity；every = 00:05:00；aggregate = Mean" />
-                            </VerticalStackLayout>
-                        </Border>
-                    </VerticalStackLayout>
-                </Border>
             </Grid>
 
             <VerticalStackLayout IsVisible="{Binding ShowWorkspace}" Spacing="18">
-                <Grid ColumnDefinitions="360,*" ColumnSpacing="18">
+                <Grid x:Name="DeviceWorkspace" RowDefinitions="Auto,Auto" RowSpacing="18">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition x:Name="DeviceListColumn" Width="*" />
+                        <ColumnDefinition x:Name="DeviceDetailColumn" Width="0" />
+                    </Grid.ColumnDefinitions>
                     <Border BackgroundColor="White" Stroke="#E2E8F0" StrokeThickness="1" Padding="18">
                         <Border.StrokeShape>
                             <RoundRectangle CornerRadius="18" />
@@ -153,10 +117,11 @@
 
                             <Button Text="刷新设备列表" Command="{Binding LoadDevicesCommand}" />
 
-                            <CollectionView ItemsSource="{Binding Devices}"
+                            <CollectionView x:Name="DeviceList" ItemsSource="{Binding Devices}"
                                             SelectedItem="{Binding SelectedDevice}"
                                             SelectionMode="Single"
-                                            HeightRequest="520">
+                                            InputTransparent="{Binding IsBusy}"
+                                            HeightRequest="250">
                                 <CollectionView.ItemTemplate>
                                     <DataTemplate x:DataType="models:DeviceSummary">
                                         <Border Margin="0,0,0,10" BackgroundColor="#F8FAFC" Stroke="#E2E8F0" StrokeThickness="1" Padding="12">
@@ -179,12 +144,12 @@
                         </VerticalStackLayout>
                     </Border>
 
-                    <VerticalStackLayout Grid.Column="1" Spacing="18">
+                    <VerticalStackLayout x:Name="DeviceDetailPanel" Grid.Row="1" Spacing="18">
                         <Border BackgroundColor="White" Stroke="#E2E8F0" StrokeThickness="1" Padding="18">
                             <Border.StrokeShape>
                                 <RoundRectangle CornerRadius="18" />
                             </Border.StrokeShape>
-                            <Grid ColumnDefinitions="2*,*,*,*" ColumnSpacing="18">
+                            <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto" ColumnSpacing="14" RowSpacing="12">
                                 <VerticalStackLayout>
                                     <Label Text="{Binding SelectedDeviceDetail.Name}" FontSize="24" FontAttributes="Bold" />
                                     <Label Text="{Binding SelectedDeviceDetail.IdentitySummary}" TextColor="#64748B" />
@@ -194,12 +159,12 @@
                                     <Label Text="{Binding SelectedDeviceDetail.CustomerName}" />
                                     <Label Text="{Binding SelectedDeviceDetail.TenantName}" TextColor="#64748B" />
                                 </VerticalStackLayout>
-                                <VerticalStackLayout Grid.Column="2">
+                                <VerticalStackLayout Grid.Row="1">
                                     <Label Text="设备状态" FontAttributes="Bold" />
                                     <Label Text="{Binding SelectedDeviceDetail.ActivityText}" />
                                     <Label Text="{Binding SelectedDeviceDetail.LastActivityText}" TextColor="#64748B" />
                                 </VerticalStackLayout>
-                                <VerticalStackLayout Grid.Column="3">
+                                <VerticalStackLayout Grid.Row="1" Grid.Column="1">
                                     <Label Text="其它信息" FontAttributes="Bold" />
                                     <Label Text="{Binding SelectedDeviceDetail.DeviceType}" />
                                     <Label Text="{Binding SelectedDeviceDetail.Owner}" TextColor="#64748B" />
@@ -208,7 +173,11 @@
                             </Grid>
                         </Border>
 
-                        <Grid ColumnDefinitions="*,*" ColumnSpacing="18">
+                        <Grid x:Name="DeviceData" RowDefinitions="Auto,Auto" RowSpacing="18">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition x:Name="LatestTelemetryColumn" Width="0" />
+                            </Grid.ColumnDefinitions>
                             <Border BackgroundColor="White" Stroke="#E2E8F0" StrokeThickness="1" Padding="18">
                                 <Border.StrokeShape>
                                     <RoundRectangle CornerRadius="18" />
@@ -232,7 +201,7 @@
                                 </VerticalStackLayout>
                             </Border>
 
-                            <Border Grid.Column="1" BackgroundColor="White" Stroke="#E2E8F0" StrokeThickness="1" Padding="18">
+                            <Border x:Name="LatestTelemetryPanel" Grid.Row="1" BackgroundColor="White" Stroke="#E2E8F0" StrokeThickness="1" Padding="18">
                                 <Border.StrokeShape>
                                     <RoundRectangle CornerRadius="18" />
                                 </Border.StrokeShape>
@@ -250,8 +219,9 @@
                                                 <Border.StrokeShape>
                                                     <RoundRectangle CornerRadius="8" />
                                                 </Border.StrokeShape>
-                                                <Grid WidthRequest="{Binding TelemetryChartWidth}" HeightRequest="{Binding TelemetryChartHeight}">
+                                                <Grid HeightRequest="{Binding TelemetryChartHeight}">
                                                     <shapes:Polyline Points="{Binding LatestTelemetryChartPoints}"
+                                                                     Aspect="Fill"
                                                                      Stroke="#0EA5E9"
                                                                      StrokeThickness="2" />
                                                 </Grid>
@@ -315,11 +285,11 @@
                                     </Border.StrokeShape>
                                     <VerticalStackLayout Spacing="8">
                                         <Label Text="{Binding TelemetrySummary}" TextColor="#475569" />
-                                        <HorizontalStackLayout Spacing="8">
-                                            <Button Text="最近 1 小时" Command="{Binding ApplyTimeRangeCommand}" CommandParameter="1h" />
-                                            <Button Text="最近 24 小时" Command="{Binding ApplyTimeRangeCommand}" CommandParameter="24h" />
-                                            <Button Text="最近 7 天" Command="{Binding ApplyTimeRangeCommand}" CommandParameter="7d" />
-                                        </HorizontalStackLayout>
+                                        <Grid ColumnDefinitions="*,*,*" ColumnSpacing="6">
+                                            <Button Text="1 小时" Command="{Binding ApplyTimeRangeCommand}" CommandParameter="1h" />
+                                            <Button Grid.Column="1" Text="24 小时" Command="{Binding ApplyTimeRangeCommand}" CommandParameter="24h" />
+                                            <Button Grid.Column="2" Text="7 天" Command="{Binding ApplyTimeRangeCommand}" CommandParameter="7d" />
+                                        </Grid>
                                     </VerticalStackLayout>
                                 </Border>
 
@@ -335,8 +305,9 @@
                                             <Border.StrokeShape>
                                                 <RoundRectangle CornerRadius="8" />
                                             </Border.StrokeShape>
-                                            <Grid WidthRequest="{Binding TelemetryChartWidth}" HeightRequest="{Binding TelemetryChartHeight}">
+                                            <Grid HeightRequest="{Binding TelemetryChartHeight}">
                                                 <shapes:Polyline Points="{Binding QueryTelemetryChartPoints}"
+                                                                 Aspect="Fill"
                                                                  Stroke="#2563EB"
                                                                  StrokeThickness="2" />
                                             </Grid>

@@ -35,7 +35,7 @@ public partial class MainWindowViewModel : ViewModelBase
     public RelayCommand<string> ApplyTimeRangeCommand { get; }
 
     [ObservableProperty]
-    private string serverUrl = "http://localhost:5000";
+    private string serverUrl = "https://iotsharp.online";
 
     [ObservableProperty]
     private string userName = string.Empty;
@@ -81,6 +81,12 @@ public partial class MainWindowViewModel : ViewModelBase
 
     [ObservableProperty]
     private double captchaCanvasHeight = 180;
+
+    [ObservableProperty]
+    private double captchaPieceWidth = 80;
+
+    [ObservableProperty]
+    private double captchaPieceHeight = 80;
 
     [ObservableProperty]
     private double captchaMaxOffset = 240;
@@ -147,9 +153,8 @@ public partial class MainWindowViewModel : ViewModelBase
         LoginCommand = new AsyncRelayCommand(LoginAsync, CanLogin);
         LoadDevicesCommand = new AsyncRelayCommand(LoadDevicesAsync, CanLoadDevices);
         QueryTelemetryCommand = new AsyncRelayCommand(QueryTelemetryAsync, CanQueryTelemetry);
-        LogoutCommand = new RelayCommand(Logout);
+        LogoutCommand = new RelayCommand(Logout, () => IsAuthenticated && !IsBusy);
         ApplyTimeRangeCommand = new RelayCommand<string>(ApplyTimeRange);
-        _ = RefreshCaptchaAsync();
     }
 
     public bool ShowLoginPanel => !IsAuthenticated;
@@ -168,6 +173,7 @@ public partial class MainWindowViewModel : ViewModelBase
         LoginCommand.NotifyCanExecuteChanged();
         LoadDevicesCommand.NotifyCanExecuteChanged();
         QueryTelemetryCommand.NotifyCanExecuteChanged();
+        LogoutCommand.NotifyCanExecuteChanged();
     }
 
     partial void OnIsAuthenticatedChanged(bool value)
@@ -177,6 +183,7 @@ public partial class MainWindowViewModel : ViewModelBase
         OnPropertyChanged(nameof(CurrentSessionText));
         LoadDevicesCommand.NotifyCanExecuteChanged();
         QueryTelemetryCommand.NotifyCanExecuteChanged();
+        LogoutCommand.NotifyCanExecuteChanged();
     }
 
     partial void OnCurrentUserDisplayNameChanged(string value) => OnPropertyChanged(nameof(CurrentSessionText));
@@ -189,6 +196,10 @@ public partial class MainWindowViewModel : ViewModelBase
 
     partial void OnServerUrlChanged(string value)
     {
+        CaptchaClientId = string.Empty;
+        CaptchaBackgroundImage = null;
+        CaptchaPieceImage = null;
+        CaptchaMove = 0;
         RefreshCaptchaCommand.NotifyCanExecuteChanged();
         LoginCommand.NotifyCanExecuteChanged();
     }
@@ -232,19 +243,8 @@ public partial class MainWindowViewModel : ViewModelBase
         {
             ClearError();
             var captcha = await _apiClient.CreateCaptchaAsync(ServerUrl);
-            var background = Base64BitmapFactory.Create(captcha.BackgroundBase64);
-            var piece = Base64BitmapFactory.Create(captcha.PieceBase64);
-
-            CaptchaClientId = captcha.ClientId;
-            CaptchaYOffset = captcha.OffsetY;
-            CaptchaMove = 0;
-            SetCaptchaImages(background?.ImageSource, piece?.ImageSource);
-            CaptchaCanvasWidth = background?.Width > 0 ? background.Width : 320;
-            CaptchaCanvasHeight = background?.Height > 0 ? background.Height : 180;
-            CaptchaMaxOffset = background is not null && piece is not null && background.Width > 0 && piece.Width > 0
-                ? Math.Max(0, background.Width - piece.Width)
-                : 240;
-            StatusMessage = "验证码已更新，请拖动拼图后登录。";
+            ApplyCaptcha(captcha);
+            StatusMessage = "验证码已更新，请移动滑块后登录。";
         });
     }
 
@@ -257,6 +257,7 @@ public partial class MainWindowViewModel : ViewModelBase
             CurrentUserDisplayName = user.DisplayName;
             CurrentCustomerDisplayName = $"{user.CustomerName} / {user.TenantName}";
             IsAuthenticated = true;
+            Password = string.Empty;
             StatusMessage = "登录成功，正在加载设备列表。";
             await LoadDevicesCoreAsync();
         }, refreshCaptchaOnFailure: true);
@@ -281,46 +282,42 @@ public partial class MainWindowViewModel : ViewModelBase
             return;
         }
 
-        if (SelectedDevice is null || Devices.All(device => device.Id != SelectedDevice.Id))
-        {
-            SelectedDevice = Devices[0];
-        }
-        else
-        {
-            SelectedDevice = Devices.First(device => device.Id == SelectedDevice.Id);
-        }
+        var selection = Devices.FirstOrDefault(device => device.Id == SelectedDevice?.Id) ?? Devices[0];
+        SelectedDevice = selection;
+        await LoadSelectedDeviceCoreAsync(selection);
     }
 
-    private async Task LoadSelectedDeviceAsync(DeviceSummary device)
+    private Task LoadSelectedDeviceAsync(DeviceSummary device)
+        => ExecuteBusyAsync($"正在加载 {device.Name} ...", () => LoadSelectedDeviceCoreAsync(device));
+
+    /// <summary>加载仍处于选中状态的设备数据，供设备切换和列表刷新共用。</summary>
+    private async Task LoadSelectedDeviceCoreAsync(DeviceSummary device)
     {
-        await ExecuteBusyAsync($"正在加载 {device.Name} ...", async () =>
+        var detailTask = _apiClient.GetDeviceDetailAsync(device.Id);
+        var attributeTask = _apiClient.GetAttributeLatestAsync(device.Id);
+        var telemetryTask = _apiClient.GetTelemetryLatestAsync(device.Id);
+        await Task.WhenAll(detailTask, attributeTask, telemetryTask);
+
+        if (SelectedDevice?.Id != device.Id)
         {
-            var detailTask = _apiClient.GetDeviceDetailAsync(device.Id);
-            var attributeTask = _apiClient.GetAttributeLatestAsync(device.Id);
-            var telemetryTask = _apiClient.GetTelemetryLatestAsync(device.Id);
-            await Task.WhenAll(detailTask, attributeTask, telemetryTask);
+            return;
+        }
 
-            if (SelectedDevice?.Id != device.Id)
-            {
-                return;
-            }
+        SelectedDeviceDetail = await detailTask;
+        ReplaceCollection(Attributes, await attributeTask);
+        ReplaceCollection(LatestTelemetry, await telemetryTask);
+        UpdateLatestTelemetryVisuals();
+        ReplaceCollection(QueryTelemetryResults, Array.Empty<DataValueItem>());
+        QueryTelemetryInsights = "重新选择设备后，请再次执行聚合查询。";
+        QueryTelemetryKeySummary = "暂无聚合曲线。";
+        QueryTelemetryChartPoints = string.Empty;
 
-            SelectedDeviceDetail = await detailTask;
-            ReplaceCollection(Attributes, await attributeTask);
-            ReplaceCollection(LatestTelemetry, await telemetryTask);
-            UpdateLatestTelemetryVisuals();
-            ReplaceCollection(QueryTelemetryResults, Array.Empty<DataValueItem>());
-            QueryTelemetryInsights = "重新选择设备后，请再次执行聚合查询。";
-            QueryTelemetryKeySummary = "暂无聚合曲线。";
-            QueryTelemetryChartPoints = string.Empty;
+        if (string.IsNullOrWhiteSpace(TelemetryKeys))
+        {
+            TelemetryKeys = string.Join(',', LatestTelemetry.Select(item => item.KeyName).Take(3));
+        }
 
-            if (string.IsNullOrWhiteSpace(TelemetryKeys))
-            {
-                TelemetryKeys = string.Join(',', LatestTelemetry.Select(item => item.KeyName).Take(3));
-            }
-
-            TelemetrySummary = $"已加载 {LatestTelemetry.Count} 条最新遥测，支持继续查询聚合数据。";
-        });
+        TelemetrySummary = $"已加载 {LatestTelemetry.Count} 条最新遥测，支持继续查询聚合数据。";
     }
 
     private async Task QueryTelemetryAsync()
@@ -367,6 +364,7 @@ public partial class MainWindowViewModel : ViewModelBase
         ReplaceCollection(QueryTelemetryResults, Array.Empty<DataValueItem>());
         SelectedDevice = null;
         SelectedDeviceDetail = null;
+        TelemetryKeys = string.Empty;
         DeviceInventorySummary = "登录后加载设备库存。";
         ClearTelemetryVisuals();
         TelemetrySummary = "已退出登录。";
@@ -408,17 +406,7 @@ public partial class MainWindowViewModel : ViewModelBase
         try
         {
             var captcha = await _apiClient.CreateCaptchaAsync(ServerUrl);
-            var background = Base64BitmapFactory.Create(captcha.BackgroundBase64);
-            var piece = Base64BitmapFactory.Create(captcha.PieceBase64);
-            CaptchaClientId = captcha.ClientId;
-            CaptchaYOffset = captcha.OffsetY;
-            CaptchaMove = 0;
-            SetCaptchaImages(background?.ImageSource, piece?.ImageSource);
-            CaptchaCanvasWidth = background?.Width > 0 ? background.Width : 320;
-            CaptchaCanvasHeight = background?.Height > 0 ? background.Height : 180;
-            CaptchaMaxOffset = background is not null && piece is not null && background.Width > 0 && piece.Width > 0
-                ? Math.Max(0, background.Width - piece.Width)
-                : 240;
+            ApplyCaptcha(captcha);
         }
         catch
         {
@@ -560,10 +548,22 @@ public partial class MainWindowViewModel : ViewModelBase
         return new TelemetryVisualization(string.Join(' ', pointTokens), insights, keySummary);
     }
 
-    private void SetCaptchaImages(ImageSource? background, ImageSource? piece)
+    /// <summary>应用验证码图片和原始像素尺寸，供滑块计算服务端坐标。</summary>
+    private void ApplyCaptcha(CaptchaSession captcha)
     {
-        CaptchaBackgroundImage = background;
-        CaptchaPieceImage = piece;
+        var background = Base64BitmapFactory.Create(captcha.BackgroundBase64);
+        var piece = Base64BitmapFactory.Create(captcha.PieceBase64);
+
+        CaptchaClientId = captcha.ClientId;
+        CaptchaYOffset = captcha.OffsetY;
+        CaptchaMove = 0;
+        CaptchaCanvasWidth = background?.Width > 0 ? background.Width : 320;
+        CaptchaCanvasHeight = background?.Height > 0 ? background.Height : 180;
+        CaptchaPieceWidth = piece?.Width > 0 ? piece.Width : 80;
+        CaptchaPieceHeight = piece?.Height > 0 ? piece.Height : 80;
+        CaptchaMaxOffset = Math.Max(1, CaptchaCanvasWidth - CaptchaPieceWidth);
+        CaptchaBackgroundImage = background?.ImageSource;
+        CaptchaPieceImage = piece?.ImageSource;
     }
 
     private sealed record TelemetryVisualization(string Points, string Insights, string Keys);
